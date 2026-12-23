@@ -1,213 +1,218 @@
-# Nexus-Battle-Community
+<div align="center">
 
-Servicio de comunidad de Nexus Battles VI. Implementa el bounded context **Community**: hilos de conversación, mensajes y moderación.
+<img src="docs/media/logo.webp" alt="The Nexus Battles VI" width="420" />
 
-Este repositorio contiene código y Pull Requests. No contiene Issues ni Product Backlog: la fuente única de verdad es [Nexus-Battle-Management](https://github.com/Nexus-Battle-VI/Nexus-Battle-Management).
+# 💬 Nexus Battles VI — Community
 
-- **Team propietario:** Team Gama
-- **Arquitectura interna:** Clean + Hexagonal, con puertos y adaptadores
-- **Base de datos objetivo:** PostgreSQL (ver limitaciones más abajo)
-- **Documentación técnica del sistema:** [Nexus-Battle-Infrastructure](https://github.com/Nexus-Battle-VI/Nexus-Battle-Infrastructure)
+**La voz de los jugadores: comentarios, reseñas, reportes y moderación.**
 
-## Ocultar no es borrar
+<img src="https://img.shields.io/badge/NestJS-11-E0234E?style=for-the-badge&logo=nestjs&logoColor=white" alt="NestJS 11" />
+<img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript 5.9" />
+<img src="https://img.shields.io/badge/PostgreSQL-datos-4169E1?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL datos" />
+<img src="https://img.shields.io/badge/Pruebas-30%20archivos-C21325?style=for-the-badge&logo=jest&logoColor=white" alt="Pruebas 30 archivos" />
+<img src="https://img.shields.io/badge/Licencia-MIT-F2C14E?style=for-the-badge" alt="Licencia MIT" />
 
-Es la decisión central del contexto. Cuando se modera un mensaje:
+<img src="docs/media/demo.gif" alt="Comentario en un producto y cola de moderación donde se oculta un mensaje con su motivo" width="800" />
 
-- **deja de ser visible de inmediato**, que es lo que la comunidad necesita;
-- **el contenido se conserva en el almacén**, para que la decisión de moderación pueda revisarse o revertirse.
+[🎯 Qué hace](#-qué-hace) · [🧱 Arquitectura](#-arquitectura) · [📍 Moderación](#-el-camino-de-un-comentario) · [🔧 Cómo se hizo](#-cómo-se-hizo) · [🚀 Pruébalo](#-pruébalo-en-tu-equipo) · [🇺🇸 English](#-english)
 
-La separación se materializa en dos sitios distintos: la instantánea del agregado conserva todos los mensajes, y la proyección hacia el exterior (`toThreadDto`) filtra los ocultos. Esa división es lo que permite que ocultar sea reversible sin ser visible.
+</div>
 
-## Los mensajes no son un agregado propio
+---
 
-Un mensaje no tiene sentido fuera de su hilo, y las reglas que lo gobiernan — no publicar en un hilo cerrado, no superar el límite de mensajes — son invariantes del hilo completo. Por eso `Thread` es la raíz de agregado y los mensajes viven dentro de ella.
+## 🎯 Qué hace
 
-## Verificacion de identidad
+Community guarda lo que los jugadores dicen sobre los productos y da a los moderadores las herramientas para mantener el espacio sano.
 
-El servicio comprueba el testimonio que acompana a cada peticion contra el JWKS del user pool de Cognito ([ADR-004](https://github.com/Nexus-Battle-VI/Nexus-Battle-Infrastructure/blob/main/docs/adr/ADR-004-identity-directory.md)). Se verifica el **token de acceso**, no el de identidad: el de identidad describe al usuario para la interfaz, el de acceso es el que autoriza y el unico cuyo `client_id` puede comprobarse.
+|                          |                                                                                         |
+| ------------------------ | --------------------------------------------------------------------------------------- |
+| 💬 **Comentarios**       | Con hasta cinco imágenes por comentario                                                 |
+| ⭐ **Reseñas**           | Calificación de cada producto                                                           |
+| 🧵 **Hilos**             | Conversaciones de hasta 500 mensajes                                                    |
+| 🚩 **Reportes**          | Seis motivos: spam, ofensivo, acoso, información falsa, inapropiado y derechos de autor |
+| 🤖 **Filtro automático** | Marca términos prohibidos y patrones sospechosos                                        |
+| 🧑‍⚖️ **Moderación**        | Aprobar, ocultar, eliminar, marcar o editar, con el motivo escrito                      |
 
-La comprobacion de firma la hace [`aws-jwt-verify`](https://github.com/awslabs/aws-jwt-verify). **No se implementa verificacion criptografica a mano**: es la clase de codigo donde un error sutil no falla, sino que acepta tokens falsificados en silencio.
+<table>
+<tr>
+<td align="center" width="50%"><img src="docs/media/moderacion.webp" alt="Cola de moderación" /><br /><sub>Cola de moderación</sub></td>
+<td align="center" width="50%"><img src="docs/media/tienda.webp" alt="Tienda con productos" /><br /><sub>Los comentarios viven en cada producto</sub></td>
+</tr>
+</table>
 
-**La proteccion es el comportamiento por defecto.** El guard se registra de forma global y hay que excluir explicitamente lo que deba ser publico con `@Public()`. Al reves, cualquier endpoint nuevo naceria desprotegido y ese olvido no falla ninguna prueba.
+<sub>Las pantallas son de [Nexus-Battle-Web](https://github.com/Dabji/Nexus-Battle-Web), grabadas con datos de prueba.</sub>
 
-| Ruta                                         | Proteccion                                 |
-| -------------------------------------------- | ------------------------------------------ |
-| `GET /api/threads` y `GET /api/threads/:id`  | **Publica.** La conversacion es legible    |
-| `POST /api/threads`                          | Testimonio valido. El autor sale del `sub` |
-| `POST /api/threads/:id/posts`                | Testimonio valido. El autor sale del `sub` |
-| `POST /api/threads/:id/posts/:postId/hiding` | Rol **`MODERATOR`** o **`ADMINISTRATOR`**  |
-| `POST /api/threads/:id/closure`              | Rol **`MODERATOR`** o **`ADMINISTRATOR`**  |
-| `GET /api/health/*`                          | **Publica**                                |
+## 🧱 Arquitectura
 
-### `authorId` y `moderatorId` salieron del contrato
+Clean + Hexagonal: el dominio no conoce NestJS ni la base de datos, y ESLint lo comprueba en cada PR.
 
-Estaban en el cuerpo de la peticion, es decir, **los declaraba el cliente**. Cualquiera podia publicar en nombre de otra persona u ocultar mensajes declarandose moderador. Ahora salen del `sub` del testimonio verificado.
+```mermaid
+flowchart LR
+  web["🎮 Web"] -->|"HTTP + token"| entrada
+  acc["🔐 Account"] -->|"informe de privacidad"| entrada
+  subgraph srv["💬 Community"]
+    direction LR
+    entrada["Adaptadores<br/>de entrada"] --> casos["Casos de uso"] --> dominio["Dominio<br/>comentario, reporte, moderación"]
+    casos --> salida["Adaptadores<br/>de salida"]
+  end
+  salida --> base[("PostgreSQL")]
 
-Enviarlos ahora produce **400**: el intento de suplantacion se rechaza de forma ruidosa en lugar de aceptarse en silencio.
-
-La autoridad de moderacion **no se hereda** de haber abierto el hilo: ni el autor puede cerrarlo sin el rol.
-
-### Un binario de produccion sin autenticacion no arranca
-
-Con `NODE_ENV=production` y `AUTH_MODE=disabled`, `loadConfig` lanza `ConfigurationError` y el servicio **no llega a escuchar**. Es la traduccion en codigo del blocker de ADR-004: un aviso en el registro se pasa por alto; un arranque que falla, no.
-
-| Variable             | Efecto                                                                      |
-| -------------------- | --------------------------------------------------------------------------- |
-| `AUTH_MODE=disabled` | Se atribuye la **identidad anonima** a toda peticion. Solo desarrollo local |
-| `AUTH_MODE=jwt`      | Exige `COGNITO_USER_POOL_ID` y `COGNITO_CLIENT_ID`                          |
-
-Con `disabled` no se deja pasar sin mas: se atribuye el sujeto literal `anonymous` con todos los roles. Sin proveedor **no se sabe** quien realiza la peticion, y el dato que se guarde debe decirlo. Un registro firmado por `anonymous` es honesto; uno firmado por un identificador sin verificar, no.
-
-**El despliegue corre con `AUTH_MODE=jwt`**, no con `disabled`: este servicio verifica de verdad quien realiza cada peticion, comprobado de extremo a extremo. `disabled` sigue existiendo para desarrollo local, y con `NODE_ENV=production` impide arrancar.
-
-### De donde sale el rol que este servicio aplica
-
-Los roles llegan en el claim `cognito:groups`. **Los grupos que no corresponden a un rol conocido se descartan**: aceptarlos convertiria el pool en una fuente de roles arbitrarios, donde bastaria crear un grupo con cualquier nombre para inventar un permiso.
-
-Ese claim no lo llena el proveedor por su cuenta. **La fuente de verdad del rol
-es Account**, que lo guarda en `account_roles` (PostgreSQL) y lo refleja en los
-grupos del pool para que viaje dentro del testimonio. Conviene saberlo por dos
-motivos:
-
-- Este servicio **no debe consultar el rol a Account** en cada peticion. Lo lee
-  del testimonio, que ya viene firmado, y por eso una caida de Account no tumba
-  la autorizacion de este servicio.
-- Un rol recien concedido **no aparece hasta que se emite un testimonio nuevo**.
-  El anterior sigue siendo valido y sigue diciendo lo que decia cuando se emitio.
-
-Hasta el 2026-08-29 ese reflejo no existia: Account escribia el rol en su base y
-el testimonio viajaba sin `cognito:groups`, de modo que este servicio veia **sin
-ningun rol** a quien se hubiera registrado. No daba sintoma porque ninguna puerta
-de este servicio pide `PLAYER`, pero la divergencia era invisible, no
-inexistente.
-
-## Persistencia
-
-PostgreSQL con **Kysely** ([ADR-012](https://github.com/Nexus-Battle-VI/Nexus-Battle-Infrastructure/blob/main/docs/adr/ADR-012-orm-odm.md)). Kysely es un constructor de consultas, no un ORM: **cada consulta está escrita a la vista**, y no hay carga perezosa que dispare consultas dentro de un bucle sin que aparezcan en el código.
-
-| Variable                      | Efecto                                                       |
-| ----------------------------- | ------------------------------------------------------------ |
-| `PERSISTENCE_DRIVER=memory`   | Repositorio en proceso. **El estado se pierde al reiniciar** |
-| `PERSISTENCE_DRIVER=postgres` | Adaptador real. Exige `DATABASE_URL`                         |
-
-### El esquema no se migra al arrancar
-
-```bash
-npm run migrate
 ```
 
-Es un paso explícito del despliegue, y el motivo es concreto: migrar desde el arranque hace que **varias réplicas migren a la vez**, y que un despliegue con una migración rota deje el servicio en **bucle de reinicio** en lugar de fallar una sola vez, de forma visible.
+- El autor sale **del token**, nunca del formulario: nadie puede escribir en nombre de otra persona.
+- **Ocultar no es borrar**: el comentario deja de verse, pero quien modera lo conserva para revisar.
+- El filtro automático **marca, no castiga**: la decisión es de una persona.
+- Cada acción de moderación guarda quién, cuándo y por qué.
 
-### El orden de los mensajes es una columna, no una deducción
+## 📍 El camino de un comentario
 
-Los mensajes llevan `position`. Lo tentador sería ordenar por `created_at`, pero con un reloj fijo —el de las pruebas— dos mensajes comparten instante y el orden pasaría a depender del identificador, que no significa nada.
-
-### Publicar un mensaje no reescribe los otros 499
-
-Un hilo admite hasta 500 mensajes. Borrarlos e insertarlos en cada guardado significaría reescribir 500 filas para publicar una. Se insertan con `on conflict` y una cláusula `where` que compara contra `excluded`: sin ella PostgreSQL escribiría una versión nueva de cada fila igualmente, porque **una actualización que no cambia nada sigue siendo una escritura**.
-
-`list()` lee todos los hilos con sus mensajes en **dos consultas**, no en una por hilo.
-
-### Las restricciones viven en el motor
-
-Estado del hilo, unicidad de la posición dentro del hilo y clave foránea a `threads`. El **autor no lleva clave foránea**: vive en Account, y una clave foránea entre servicios está prohibida en este proyecto.
-
-Una migración no puede importar el dominio, así que el vocabulario se repite en SQL. Hay pruebas que comparan ambos y fallan si divergen.
-
-### Pruebas contra el motor real
-
-```bash
-npm run test:db
+```mermaid
+flowchart LR
+  a["Comentario<br/>publicado"] --> f{"¿El filtro<br/>lo marca?"}
+  f -->|"no"| v["Visible"]
+  f -->|"sí"| c["Cola de<br/>moderación"]
+  v -->|"alguien<br/>lo reporta"| c
+  c --> d["Una persona<br/>decide"]
+  d --> r["Aprobar · ocultar<br/>eliminar · editar"]
 ```
 
-Levantan PostgreSQL 17 en un contenedor con Testcontainers. **Necesitan Docker**, y por eso están fuera de `npm test`: quien trabaja en el dominio o en los casos de uso no debería necesitarlo. El CI ejecuta ambas suites.
+## 🔧 Cómo se hizo
 
-Lo que comprueban no se puede comprobar de otra forma: que las restricciones existan de verdad y que el guardado haga lo que dice. Un doble de prueba habría pasado con un esquema equivocado.
+A cargo de **Team Gama**, en el primer sprint. Su dominio es pequeño a propósito: conversación y moderación, sin saber nada de precios ni de batallas.
 
-## Requisitos
+**Lo que se complicó**
 
-| Herramienta | Versión                                       |
-| ----------- | --------------------------------------------- |
-| Node.js     | 24 LTS (`.nvmrc` fija el major 24)            |
-| npm         | 11 o superior                                 |
-| Docker      | opcional, para construir y ejecutar la imagen |
+- **Ocultar no ocultaba.** El comentario cambiaba de estado, pero la lista pública lo seguía devolviendo completo. Las pruebas pasaban; lo descubrimos recorriendo el flujo como lo haría una persona.
+- **Cuatro conexiones, cuatro caídas.** El servicio abría cuatro grupos de conexiones a PostgreSQL y ninguno escuchaba errores: reiniciar la base lo apagaba. Se unificaron.
+- **¿El mensaje es una entidad propia?** No. Vive dentro de su hilo, porque el límite de 500 mensajes es una regla del hilo completo. El razonamiento está en la documentación.
 
-Este repositorio usa **npm** y `package-lock.json`. No se utilizan pnpm ni yarn.
+## 🚀 Pruébalo en tu equipo
 
-## Puesta en marcha
+Necesitas **Node.js 24**. Por defecto guarda en memoria, así que no hace falta Docker ni base de datos:
 
 ```bash
-nvm use
+git clone https://github.com/Dabji/Nexus-Battle-Community.git
+cd Nexus-Battle-Community
 npm ci
-cp .env.example .env
-npm run dev
+npm run build
+npm start
 ```
 
-Con la configuración por defecto el servicio arranca con el repositorio en memoria: no requiere base de datos ni servicios externos.
+|                           |                                          |
+| ------------------------- | ---------------------------------------- |
+| Documentación de la API   | <http://localhost:3004/api/docs>         |
+| Estado del servicio       | <http://localhost:3004/api/health/ready> |
+| Hilos (vacíos al empezar) | <http://localhost:3004/api/threads>      |
 
-Documentación interactiva de la API en `http://localhost:3004/api/docs`.
+Crea hilos y comentarios desde la documentación interactiva: funciona sin ningún otro servicio.
 
-## API
+<details>
+<summary><b>🧪 Pruebas</b></summary>
 
-| Método | Ruta                                          | Descripción                                                    |
-| ------ | --------------------------------------------- | -------------------------------------------------------------- |
-| `POST` | `/api/threads`                                | Abre un hilo nuevo                                             |
-| `GET`  | `/api/threads`                                | Lista los hilos con su recuento de mensajes visibles           |
-| `GET`  | `/api/threads/:threadId`                      | Recupera un hilo con sus mensajes visibles                     |
-| `POST` | `/api/threads/:threadId/posts`                | Publica un mensaje                                             |
-| `POST` | `/api/threads/:threadId/posts/:postId/hiding` | Oculta un mensaje por moderación                               |
-| `POST` | `/api/threads/:threadId/closure`              | Cierra el hilo                                                 |
-| `GET`  | `/api/health/live`                            | El proceso responde. No consulta dependencias                  |
-| `GET`  | `/api/health/ready`                           | Evalúa las dependencias reales. Responde `503` si alguna falla |
-| `GET`  | `/api/version`                                | Servicio, versión y entorno                                    |
+```bash
+npm run test:unit
+npm run test:integration
+npm run test:coverage   # falla por debajo del 80 %
+npm run test:db         # PostgreSQL real con Testcontainers; requiere Docker
+```
 
-Un hilo cerrado sigue siendo legible: cerrar impide mensajes nuevos, no oculta la conversación.
+</details>
 
-## Scripts
-
-Los mismos que el resto de servicios del producto: `dev`, `build`, `start`, `start:prod`, `typecheck`, `lint`, `lint:fix`, `format`, `format:check`, `test`, `test:unit`, `test:integration`, `test:coverage`. La cobertura mínima exigida es del **80 %** y está configurada como umbral en Jest.
-
-## Estructura
+<details>
+<summary><b>📁 Estructura</b></summary>
 
 ```text
 src/
-  domain/            Thread, ModerationPolicy, objetos de valor y eventos.
-  application/       Casos de uso, puertos, DTO y errores.
-  adapters/
-    inbound/http/    Controladores y contratos HTTP.
-    outbound/        Persistencia y utilidades de sistema.
-  infrastructure/    Configuracion, observabilidad, salud y raiz de composicion.
-test/
-  unit/              Pruebas unitarias por capa.
-  integration/       API real levantada con el modulo completo.
+├── domain/          Comentarios, reseñas y moderación, sin dependencias
+├── application/     Casos de uso y puertos
+├── adapters/        HTTP y PostgreSQL
+└── infrastructure/  Configuración, migraciones, salud y arranque
 ```
 
-El dominio no importa NestJS, SDK de AWS, ORM, HTTP ni drivers de base de datos. La restricción se verifica en CI mediante reglas de ESLint.
+</details>
 
-## Versión de TypeScript
+## 📖 Documentación
 
-**TypeScript 5.9.3**, no 7, porque `@nestjs/cli@11.0.24` la declara como dependencia directa. Es la misma decisión que en el resto de servicios NestJS y está registrada en ADR-002.
+- [Guía técnica](docs/guia-tecnica.md): contratos, configuración y detalle de cada historia
+- [Arquitectura y decisiones de moderación](docs/architecture.md)
+- [🎓 Aprende con este repositorio](LEARN.md) · [Cómo contribuir](CONTRIBUTING.md) · [Seguridad](SECURITY.md) · [Cambios](CHANGELOG.md)
 
-## Docker
+## 🧩 Parte de Nexus Battles VI
 
-```bash
-docker build -t nexus-battle-community:local .
-docker run --rm -p 3004:3004 nexus-battle-community:local
-```
+|     | Repositorio                                                                | Qué hace                                   | Datos / tecnología |
+| --- | -------------------------------------------------------------------------- | ------------------------------------------ | ------------------ |
+| 🎮  | [Web](https://github.com/Dabji/Nexus-Battle-Web)                           | La aplicación: todo lo que ve el jugador   | React              |
+| 🔐  | [Account](https://github.com/Dabji/Nexus-Battle-Account)                   | Registro, sesión, roles y sanciones        | PostgreSQL         |
+| 🎒  | [Player-Inventory](https://github.com/Dabji/Nexus-Battle-Player-Inventory) | Héroes, equipamiento, cofres e inventario  | MongoDB            |
+| 📚  | [Catalog](https://github.com/Dabji/Nexus-Battle-Catalog)                   | Productos, habilidades y su administración | MongoDB            |
+| 🛒  | [Commerce](https://github.com/Dabji/Nexus-Battle-Commerce)                 | Carrito, pedidos y pago simulado           | PostgreSQL         |
+| ⚔️  | [Combat](https://github.com/Dabji/Nexus-Battle-Combat)                     | Batallas por turnos, chat e IA de combate  | MongoDB            |
+| 🗺️  | [Missions](https://github.com/Dabji/Nexus-Battle-Missions)                 | Misiones, dificultades y recompensas       | PostgreSQL         |
+| 🏆  | [Tournament](https://github.com/Dabji/Nexus-Battle-Tournament)             | Torneos de doble eliminación               | PostgreSQL         |
+| 🔨  | [Auction](https://github.com/Dabji/Nexus-Battle-Auction)                   | Subastas, pujas y puja automática          | PostgreSQL         |
+| 💰  | [Wallet](https://github.com/Dabji/Nexus-Battle-Wallet)                     | Créditos, reservas y apuestas              | PostgreSQL         |
+| 💬  | **Community** ← estás aquí                                                 | Comentarios, reseñas y moderación          | PostgreSQL         |
+| 🔔  | [Notifications](https://github.com/Dabji/Nexus-Battle-Notifications)       | Avisos en la campana y correos             | MongoDB            |
+| 🤖  | [Chatbot](https://github.com/Dabji/Nexus-Battle-Chatbot)                   | Asistente propio en Python, sin LLM        | PostgreSQL         |
+| ☁️  | [Infrastructure](https://github.com/Dabji/Nexus-Battle-Infrastructure)     | AWS con Terraform, ADR y despliegue        | Terraform          |
+| 📋  | [Management](https://github.com/Dabji/Nexus-Battle-Management)             | Backlog, historias de usuario y Scrum      | GitHub Projects    |
 
-La imagen es multi-etapa, se ejecuta con el usuario sin privilegios `node`, incluye solo dependencias de producción y no contiene secretos.
+## 👥 Quiénes lo construyeron
 
-## Limitaciones conocidas del alcance actual
+<table>
+<tr>
+<td align="center" width="140"><a href="https://github.com/Dabji"><img src="https://github.com/Dabji.png?size=120" width="64" alt="Dabji" /><br /><sub><b>Dabji</b></sub></a><br /><sub>Team Alfa</sub></td>
+<td align="center" width="140"><a href="https://github.com/josemora090525"><img src="https://github.com/josemora090525.png?size=120" width="64" alt="josemora090525" /><br /><sub><b>josemora090525</b></sub></a><br /><sub>Team Alfa</sub></td>
+<td align="center" width="140"><a href="https://github.com/guishe2207"><img src="https://github.com/guishe2207.png?size=120" width="64" alt="guishe2207" /><br /><sub><b>guishe2207</b></sub></a><br /><sub>Team Gama</sub></td>
+<td align="center" width="140"><a href="https://github.com/Santiagovi2006"><img src="https://github.com/Santiagovi2006.png?size=120" width="64" alt="Santiagovi2006" /><br /><sub><b>Santiagovi2006</b></sub></a><br /><sub>Team Gama</sub></td>
+</tr>
+</table>
 
-- **La persistencia por defecto es en memoria y se pierde al reiniciar.** Con `PERSISTENCE_DRIVER=postgres` opera el adaptador real sobre PostgreSQL con Kysely, probado contra un motor en contenedor. El repositorio en memoria no es un resto del andamiaje: es lo que permite probar el dominio y los casos de uso **sin Docker**.
-- **No hay control de acceso.** El identificador de quien modera llega en el cuerpo de la petición, sin verificar. Cualquiera podría ocultar mensajes o cerrar hilos. Implementarlo correctamente requiere que Account emita credenciales verificables, lo que depende del proveedor de identidad pendiente de aprobación. Es la limitación **más relevante de este servicio** y no debe desplegarse en un entorno accesible sin resolverla.
-- **No hay filtrado automático de contenido.** La moderación es manual y reactiva. Un filtro previo requiere una decisión de producto sobre qué se considera abusivo.
-- La lectura no está paginada. Con el límite de 500 mensajes por hilo es aceptable en la demo, pero no en la arquitectura objetivo.
+<sub>Según el historial de este repositorio. El equipo completo, de 18 personas, está en [Nexus-Battle-Web](https://github.com/Dabji/Nexus-Battle-Web#-equipo).</sub>
 
-## Contribución
+## 📄 Licencia
 
-Se aplican las convenciones descritas en [CONTRIBUTING.md](CONTRIBUTING.md) y la [política de trazabilidad entre repositorios](https://github.com/Nexus-Battle-VI/Nexus-Battle-Management/blob/main/docs/governance/cross-repository-traceability.md) de Management.
+Código bajo [licencia MIT](LICENSE). Proyecto académico de la Universidad Pontificia Bolivariana (UPB). El arte y la marca que aparecen en las capturas se rigen por el [inventario de recursos de Web](https://github.com/Dabji/Nexus-Battle-Web/blob/main/docs/assets/inventario-activos.md).
 
-## Licencia
+---
 
-`Licensing pending project governance`. Este repositorio todavía no tiene una licencia asignada; su definición requiere autorización del gobierno del proyecto.
+<div align="center">
+
+## 🇺🇸 English
+
+</div>
+
+**Community** holds what players say about products in Nexus Battles VI, and gives moderators the tools to keep it healthy.
+
+- **The author comes from the token**, so nobody can post as someone else.
+- **Hiding is not deleting:** hidden comments leave the public list but stay available for review.
+- **The automatic filter flags, people decide.**
+- **Audited moderation:** every action records who, when and why.
+- **Clean + Hexagonal**, 30 test files and an 80% coverage floor.
+
+**Run it:** `npm ci && npm run build && npm start` with Node.js 24. It stores data in memory by default; API docs at <http://localhost:3004/api/docs>.
+
+<details>
+<summary><b>All 15 repositories</b></summary>
+
+|     | Repository                                                                 | What it does                            | Data / tech     |
+| --- | -------------------------------------------------------------------------- | --------------------------------------- | --------------- |
+| 🎮  | [Web](https://github.com/Dabji/Nexus-Battle-Web)                           | The app: everything the player sees     | React           |
+| 🔐  | [Account](https://github.com/Dabji/Nexus-Battle-Account)                   | Sign-up, sessions, roles and sanctions  | PostgreSQL      |
+| 🎒  | [Player-Inventory](https://github.com/Dabji/Nexus-Battle-Player-Inventory) | Heroes, gear, chests and inventory      | MongoDB         |
+| 📚  | [Catalog](https://github.com/Dabji/Nexus-Battle-Catalog)                   | Products, skills and their back office  | MongoDB         |
+| 🛒  | [Commerce](https://github.com/Dabji/Nexus-Battle-Commerce)                 | Cart, orders and simulated checkout     | PostgreSQL      |
+| ⚔️  | [Combat](https://github.com/Dabji/Nexus-Battle-Combat)                     | Turn-based battles, chat and combat AI  | MongoDB         |
+| 🗺️  | [Missions](https://github.com/Dabji/Nexus-Battle-Missions)                 | Missions, difficulties and rewards      | PostgreSQL      |
+| 🏆  | [Tournament](https://github.com/Dabji/Nexus-Battle-Tournament)             | Double-elimination tournaments          | PostgreSQL      |
+| 🔨  | [Auction](https://github.com/Dabji/Nexus-Battle-Auction)                   | Auctions, bids and auto-bid             | PostgreSQL      |
+| 💰  | [Wallet](https://github.com/Dabji/Nexus-Battle-Wallet)                     | Credits, holds and stakes               | PostgreSQL      |
+| 💬  | **Community** ← you are here                                               | Comments, reviews and moderation        | PostgreSQL      |
+| 🔔  | [Notifications](https://github.com/Dabji/Nexus-Battle-Notifications)       | In-app alerts and emails                | MongoDB         |
+| 🤖  | [Chatbot](https://github.com/Dabji/Nexus-Battle-Chatbot)                   | In-house Python assistant, no LLM       | PostgreSQL      |
+| ☁️  | [Infrastructure](https://github.com/Dabji/Nexus-Battle-Infrastructure)     | AWS with Terraform, ADRs and deployment | Terraform       |
+| 📋  | [Management](https://github.com/Dabji/Nexus-Battle-Management)             | Backlog, user stories and Scrum         | GitHub Projects |
+
+</details>
+
+Code under the [MIT License](LICENSE). Academic project of the Universidad Pontificia Bolivariana (UPB).
